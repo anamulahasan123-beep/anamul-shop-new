@@ -6189,5 +6189,174 @@ Fridge in stock? "Sorry Sir, Refrigerator 190L is currently out of stock."
   }
 })();
 </script>
+  <!-- ===== FIREBASE CLOUD SYNC ===== -->
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>
+(function(){
+  if(window.__fbCloudLoaded) return;
+  window.__fbCloudLoaded = true;
+
+  var firebaseConfig = {
+    apiKey: "AIzaSyD7qx8TZ304GzQQp3ePLgfy_vRuWMCIBSI",
+    authDomain: "anamul-shop.firebaseapp.com",
+    databaseURL: "https://anamul-shop-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId: "anamul-shop",
+    storageBucket: "anamul-shop.firebasestorage.app",
+    messagingSenderId: "588820656419",
+    appId: "1:588820656419:web:67c66d57f2be3758505c96"
+  };
+
+  if(!window.firebase){ console.error("Firebase SDK load hoyni"); return; }
+  firebase.initializeApp(firebaseConfig);
+  var db = firebase.database();
+  var productsRef = db.ref("anamul_store/products");
+  var ordersRef   = db.ref("anamul_store/orders");
+
+  function getProdArr(){
+    try{ if(typeof products !== "undefined" && Array.isArray(products)) return products; }catch(e){}
+    if(window.products && Array.isArray(window.products)) return window.products;
+    return [];
+  }
+  function getOrdArr(){
+    try{ if(typeof orders !== "undefined" && Array.isArray(orders)) return orders; }catch(e){}
+    if(window.orders && Array.isArray(window.orders)) return window.orders;
+    return [];
+  }
+
+  /* ১) ক্লাউডে প্রোডাক্ট আপলোড */
+  function pushProductsToCloud(silent){
+    var list = getProdArr();
+    if(!list.length) return;
+    var obj = {};
+    list.forEach(function(p){ if(p && p.id != null) obj[p.id] = p; });
+    productsRef.set(obj).then(function(){
+      if(!silent) alert("☁️ সব প্রোডাক্ট ক্লাউডে সেভ হয়েছে! এখন সব কাস্টমার এটি দেখতে পাবে।");
+    }).catch(function(err){
+      alert("Cloud save error: " + err.message);
+    });
+  }
+  window.pushProductsToCloud = pushProductsToCloud;
+
+  /* ২) ক্লাউড থেকে প্রোডাক্ট লোড (রিয়েল-টাইম) */
+  productsRef.on("value", function(snap){
+    var val = snap.val();
+    if(!val) return;
+    var arr = Object.values(val);
+    var list = getProdArr();
+    list.length = 0;
+    arr.forEach(function(p){ list.push(p); });
+    try{
+      localStorage.setItem("as_custom", JSON.stringify(arr.filter(function(p){ return p.id >= 1000000000000; })));
+    }catch(e){}
+    if(typeof rebuildCats === "function") rebuildCats();
+    if(typeof renderCats === "function") renderCats();
+    if(typeof renderGrid === "function") renderGrid();
+  });
+
+  /* ৩) Admin থেকে সেভ/ডিলিট/টগল করলে ক্লাউডেও যাবে */
+  function wrapAdminFn(name){
+    var orig = window[name];
+    if(typeof orig !== "function" || orig.__wrapped) return;
+    var wrapped = function(){
+      var r = orig.apply(this, arguments);
+      setTimeout(function(){ pushProductsToCloud(true); }, 600);
+      return r;
+    };
+    wrapped.__wrapped = true;
+    window[name] = wrapped;
+  }
+  ["adminSave", "adminDel", "adminToggle", "adminImport"].forEach(wrapAdminFn);
+
+  /* ৪) নতুন অর্ডার ক্লাউডে পাঠানো */
+  function pushOrderToCloud(order){
+    if(!order || !order.id) return;
+    ordersRef.child(order.id).set(order).catch(function(){});
+  }
+  window.pushOrderToCloud = pushOrderToCloud;
+
+  var origPlaceOrder = window.placeOrder;
+  if(typeof origPlaceOrder === "function" && !origPlaceOrder.__wrapped){
+    var newPlaceOrder = function(){
+      var r = origPlaceOrder.apply(this, arguments);
+      setTimeout(function(){
+        var list = getOrdArr();
+        if(list.length && list[0]) pushOrderToCloud(list[0]);
+      }, 800);
+      return r;
+    };
+    newPlaceOrder.__wrapped = true;
+    window.placeOrder = newPlaceOrder;
+  }
+
+  /* ৫) ক্লাউড থেকে অর্ডার লোড ও স্ট্যাটাস সিঙ্ক */
+  ordersRef.on("value", function(snap){
+    var val = snap.val();
+    if(!val) return;
+    var cloudOrders = Object.values(val).sort(function(a,b){
+      return (b.time || 0) - (a.time || 0);
+    });
+    var local = getOrdArr();
+    var localIds = {};
+    local.forEach(function(o){ if(o && o.id) localIds[o.id] = true; });
+    var changed = false;
+    cloudOrders.forEach(function(o){
+      if(o && o.id && !localIds[o.id]){
+        local.push(o);
+        localIds[o.id] = true;
+        changed = true;
+      }
+    });
+    local.forEach(function(lo){
+      var co = cloudOrders.find(function(x){ return x.id === lo.id; });
+      if(co && co.status && lo.status !== co.status){ lo.status = co.status; changed = true; }
+    });
+    if(changed){
+      try{ localStorage.setItem("as_orders", JSON.stringify(local)); }catch(e){}
+      if(typeof window.openOrders === "function" && document.getElementById("ordersModal") && document.getElementById("ordersModal").classList.contains("show")){
+        window.openOrders();
+      }
+    }
+  });
+
+  /* ৬) স্ট্যাটাস আপডেট ক্লাউডে পাঠানো */
+  var origSetStatus = window.adminSetOrderStatus;
+  if(typeof origSetStatus === "function" && !origSetStatus.__wrapped){
+    var newSetStatus = function(orderId, status){
+      var r = origSetStatus.apply(this, arguments);
+      if(orderId && status){
+        ordersRef.child(orderId).update({ status: status }).catch(function(){});
+      }
+      return r;
+    };
+    newSetStatus.__wrapped = true;
+    window.adminSetOrderStatus = newSetStatus;
+  }
+
+  /* ৭) Admin Panel-এ "☁️ Upload All Products to Cloud" বাটন */
+  function addCloudUploadBtn(){
+    var adminModal = document.getElementById("adminModal");
+    if(!adminModal || document.getElementById("cloudUploadBtn")) return;
+    var sheet = adminModal.querySelector(".sheet");
+    if(!sheet) return;
+    var btn = document.createElement("button");
+    btn.id = "cloudUploadBtn";
+    btn.type = "button";
+    btn.textContent = "☁️ Upload All Products to Cloud";
+    btn.style.cssText = "width:100%;padding:11px;margin-top:8px;background:#0ea5e9;color:#fff;font-weight:700;border:none;border-radius:6px;cursor:pointer";
+    btn.onclick = function(){ pushProductsToCloud(false); };
+    sheet.appendChild(btn);
+  }
+  var adminObs = new MutationObserver(function(){
+    if(document.getElementById("adminModal") && document.getElementById("adminModal").classList.contains("show")){
+      addCloudUploadBtn();
+    }
+  });
+  var adminModalEl = document.getElementById("adminModal");
+  if(adminModalEl) adminObs.observe(adminModalEl, { attributes: true, attributeFilter: ["class"] });
+
+  window.__fbDB = db;
+})();
+</script>
 </body>
 </html>
